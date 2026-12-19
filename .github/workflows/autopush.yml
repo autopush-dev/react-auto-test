@@ -1,0 +1,102 @@
+# Deploys this site to AutoPush whenever you push to main.
+# Added by AutoPush (https://autopush.dev). Manage it from your site's GitHub
+# settings in the AutoPush dashboard - edits here may be overwritten.
+#
+# Build variables (for example VITE_API_URL or REACT_APP_API_URL): add them in
+# this repository under Settings > Secrets and variables > Actions > Variables.
+# Every repository variable is available to the build.
+name: Deploy to AutoPush
+
+on:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  # Lets AutoPush confirm this run really came from this repository -
+  # no AutoPush token or secret needs to be stored here.
+  id-token: write
+
+concurrency:
+  group: autopush-cd79d2ef
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: .
+    env:
+      AUTOPUSH_SITE_ID: cd79d2ef
+      AUTOPUSH_API: https://api.autopush.dev
+      AUTOPUSH_OUTPUT_DIR: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pick Node version
+        id: node
+        run: |
+          V="lts/*"
+          if [ -f .nvmrc ]; then V=$(tr -d '[:space:]' < .nvmrc)
+          elif [ -f .node-version ]; then V=$(tr -d '[:space:]' < .node-version); fi
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ steps.node.outputs.version }}
+
+      - name: Load build variables
+        env:
+          VARS_JSON: ${{ toJSON(vars) }}
+        run: |
+          echo "$VARS_JSON" | jq -r 'to_entries[] | "\(.key)<<__AUTOPUSH_EOF__\n\(.value)\n__AUTOPUSH_EOF__"' >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        run: |
+          # Newer Node versions no longer bundle corepack, so install it first.
+          if [ -f pnpm-lock.yaml ]; then npm install -g corepack@latest && corepack enable && pnpm install --frozen-lockfile
+          elif [ -f yarn.lock ]; then npm install -g corepack@latest && corepack enable && yarn install --frozen-lockfile
+          elif [ -f package-lock.json ]; then npm ci
+          else npm install; fi
+
+      - name: Build
+        env:
+          # Create React App fails the build on lint warnings when CI=true.
+          CI: "false"
+        run: |
+          if [ -f pnpm-lock.yaml ]; then pnpm run build
+          elif [ -f yarn.lock ]; then yarn run build
+          else npm run build; fi
+
+      - name: Find the built site
+        run: |
+          OUT="$AUTOPUSH_OUTPUT_DIR"
+          if [ -z "$OUT" ]; then
+            for d in dist build out .output/public _site public; do
+              if [ -f "$d/index.html" ]; then OUT="$d"; break; fi
+            done
+          fi
+          if [ -z "$OUT" ] && [ -d dist ]; then
+            # Angular and some others build into dist/<app>/ or dist/<app>/browser/
+            OUT=$(find dist -maxdepth 3 -name index.html -printf '%h\n' | head -n 1)
+          fi
+          if [ -z "$OUT" ] || [ ! -f "$OUT/index.html" ]; then
+            echo "::error::The build finished but no index.html was found. Set the output folder in AutoPush (your site > GitHub)."
+            exit 1
+          fi
+          echo "Deploying the folder: $OUT"
+          echo "AUTOPUSH_OUT=$OUT" >> "$GITHUB_ENV"
+
+      - name: Deploy to AutoPush
+        run: |
+          TOKEN=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=autopush" | jq -r .value)
+          (cd "$AUTOPUSH_OUT" && zip -qr "$RUNNER_TEMP/site.zip" .)
+          curl -sS --fail-with-body -X POST "$AUTOPUSH_API/api/git/deploy" \
+            -H "Authorization: Bearer $TOKEN" \
+            -F "siteId=$AUTOPUSH_SITE_ID" \
+            -F "sha=$GITHUB_SHA" \
+            -F "file=@$RUNNER_TEMP/site.zip;type=application/zip"
+          echo
